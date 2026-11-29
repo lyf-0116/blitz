@@ -398,15 +398,22 @@ export function rpcAppHandler(config?: RpcConfig) {
       return new Response(null, {status: 200})
     }
 
+    // GET requests carry their params in the URL query string (so they stay
+    // cacheable). POST requests send a JSON body instead.
+    const url = new URL(req.url)
+    const queryParams = url.searchParams
+
     if (
       req.method === "POST" ||
       (req.method === "GET" && resolverConfigWithDefaults.httpMethod === "GET")
     ) {
-      const body = await req.json()
+      const body = req.method === "POST" ? await req.json() : undefined
       if (req.method === "POST" && typeof body.params === "undefined") {
         const error = {message: "Request body is missing the `params` key"}
         rpcLogger.error(error.message)
-        return new Response(JSON.stringify({result: null, error}), {status: 400})
+        return new Response(JSON.stringify({result: null, error}), {
+          headers: {"Content-Type": "application/json"},
+        })
       }
 
       try {
@@ -414,14 +421,14 @@ export function rpcAppHandler(config?: RpcConfig) {
           json:
             req.method === "POST"
               ? body.params
-              : params.params
-              ? parse(`${params.params}`)
+              : queryParams.get("params")
+              ? parse(`${queryParams.get("params")}`)
               : undefined,
           meta:
             req.method === "POST"
               ? body.meta?.params
-              : params.meta
-              ? parse(`${params.meta}`)
+              : queryParams.get("meta")
+              ? parse(`${queryParams.get("meta")}`)
               : undefined,
         })
         rpcLogger.timer.initResolver()
@@ -443,8 +450,17 @@ export function rpcAppHandler(config?: RpcConfig) {
               result: serializedResult.meta,
             },
           }),
+          {
+            headers: {"Content-Type": "application/json"},
+          },
         )
         session?.setSession(response)
+
+        rpcLogger.timer.nextJsSerializationDuration()
+        rpcLogger.nextJsSerialization()
+        rpcLogger.timer.serializerDuration().totalDuration()
+        rpcLogger.postResponse()
+
         return response
       } catch (error: any) {
         if (error._clearStack) {
@@ -469,6 +485,9 @@ export function rpcAppHandler(config?: RpcConfig) {
               error: serializedError.meta,
             },
           }),
+          {
+            headers: {"Content-Type": "application/json"},
+          },
         )
         session?.setSession(response)
         return response

@@ -49,7 +49,6 @@ export function __internal_buildRpcClient({
   httpMethod,
 }: BuildRpcClientParams): RpcClient {
   const fullRoutePath = normalizeApiRoute("/api/rpc" + routePath)
-  const routePathURL = new URL(fullRoutePath, window.location.origin)
   const httpClient: RpcClientBase = async (params, opts = {}, signal = undefined) => {
     const debug = (await import("debug")).default("blitz:rpc")
     if (!opts.fromQueryHook && !opts.fromInvoke) {
@@ -74,6 +73,11 @@ export function __internal_buildRpcClient({
       serialized = serialize(params)
     }
 
+    // Build a fresh URL on every request so params from a previous call can
+    // never leak into a later one. For GET the params live on the query string
+    // (which keeps the request cacheable); empty params must not leave behind
+    // a `params`/`meta` pair set by an earlier invocation.
+    const routePathURL = new URL(fullRoutePath, window.location.origin)
     if (httpMethod === "GET" && serialized.json) {
       routePathURL.searchParams.set("params", stringify(serialized.json))
       routePathURL.searchParams.set("meta", stringify(serialized.meta))
