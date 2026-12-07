@@ -247,7 +247,7 @@ export async function getSession(
     }
   }
   const method = req.method
-  let sessionKernel = await getSessionKernel({headers, method})
+  let sessionKernel = await getSessionKernel({headers, method, isRsc: !!isRsc})
 
   if (sessionKernel) {
     debug("Got existing session", sessionKernel)
@@ -466,7 +466,13 @@ export class SessionContextClass implements SessionContext {
     }
     const cookieHeaders = this._headers.get("set-cookie")
     if (response instanceof Response) {
-      response.headers.append("Set-Cookie", cookieHeaders!)
+      // The accumulated header may join several cookies with ", " (and cookie
+      // Expires values contain commas too). Append each parsed cookie as its
+      // own Set-Cookie entry so the Fetch/Response channel delivers them
+      // separately, matching the ServerResponse branch below.
+      for (const cookie of splitCookiesString(cookieHeaders ?? "")) {
+        response.headers.append("Set-Cookie", cookie)
+      }
     } else {
       append(response, "Set-Cookie", splitCookiesString(cookieHeaders!))
     }
@@ -589,6 +595,24 @@ const parseSessionToken = (token: string) => {
     hashedPublicData,
     version,
   }
+}
+
+/**
+ * Re-sign an existing essential session token with a new publicData fingerprint
+ * while keeping the same handle and random token id.
+ *
+ * Unlike `createSessionToken` this is deterministic for a given token and
+ * publicData value, so several concurrent requests that renew the same stale
+ * session all derive the exact same new token (and therefore the same DB
+ * checksum). This avoids the race where parallel renewals hand different
+ * tokens to the browser and the server checksum ends up out of sync.
+ */
+const reSignSessionToken = (sessionToken: string, publicData: PublicData): string => {
+  const {handle, id, version} = parseSessionToken(sessionToken)
+  const publicDataString = JSON.stringify(publicData)
+  return toBase64(
+    [handle, id, hash256(publicDataString), SESSION_TOKEN_VERSION_0].join(TOKEN_SEPARATOR),
+  )
 }
 
 const createPublicDataToken = (publicData: string | PublicData | EmptyPublicData) => {
@@ -765,9 +789,11 @@ const setPublicDataCookie = (headers: Headers, publicDataToken: string, expiresA
 async function getSessionKernel({
   headers,
   method,
+  isRsc,
 }: {
   headers: Headers
   method: string | undefined
+  isRsc: boolean
 }): Promise<SessionKernel | null> {
   const cookies = getCookiesFromHeader(headers)
   const anonymousSessionToken = cookies[COOKIE_ANONYMOUS_SESSION_TOKEN()]
@@ -832,53 +858,67 @@ async function getSessionKernel({
       throw new CSRFTokenMismatchError()
     }
 
+    const persistedPublicData = persistedSession.publicData
+      ? (JSON.parse(persistedSession.publicData) as PublicData)
+      : ({} as PublicData)
+
     /*
      * Session Renewal - Will renew if any of the following is true
-     * 1) publicData has changed
-     * 2) 1/4 of expiry time has elasped
+     * 1) publicData has changed (e.g. an admin changed a role through
+     *    `setPublicDataForUser`, which syncs every session of the user)
+     * 2) 1/4 of the expiry time has elapsed (rolling expiry window)
      *
-     *  But only renew with non-GET requests because a GET request could be from a
-     *  browser level navigation
+     * Renewal runs for every HTTP method, including read-only GET requests,
+     * so users that only browse lists keep their session alive until the
+     * idle window really closes. It only refreshes cookies / re-signs the
+     * opaque token; it never issues a redirect.
+     *
+     * In the React Server Components context (`getBlitzContext`) there is no
+     * response that can carry refreshed `Set-Cookie` headers back to the
+     * browser, so we only slide the persisted expiry there and never rotate
+     * the session token checksum — otherwise the browser would keep the old
+     * token and the next checksum comparison would fail and log the user out.
      */
-    if (method !== "GET") {
-      // The publicData in the DB could have been updated since this client last made
-      // a request. If so, then we generate a new access token
-      const hasPublicDataChanged =
-        hash256(persistedSession.publicData ?? undefined) !== hashedPublicData
-      if (hasPublicDataChanged) {
-        debug("PublicData has changed since the last request")
-      }
+    // The session token embeds the publicData fingerprint from when it was
+    // minted (or last re-signed). A mismatch against the DB row means the
+    // client's view is stale and the session needs a one-time re-sync.
+    const hasPublicDataChanged = hash256(persistedSession.publicData ?? "") !== hashedPublicData
+    if (hasPublicDataChanged) {
+      debug("PublicData has changed since the last request")
+    }
 
-      // Check if > 1/4th of the expiry time has passed
-      // (since we are doing a rolling expiry window).
-      const hasQuarterExpiryTimePassed =
-        persistedSession.expiresAt &&
-        differenceInMinutes(persistedSession.expiresAt, new Date()) <
-          0.75 * (global.sessionConfig.sessionExpiryMinutes as number)
+    // Check if > 1/4th of the expiry time has passed
+    // (since we are doing a rolling expiry window).
+    const hasQuarterExpiryTimePassed =
+      !!persistedSession.expiresAt &&
+      differenceInMinutes(persistedSession.expiresAt, new Date()) <
+        0.75 * (global.sessionConfig.sessionExpiryMinutes as number)
 
-      if (hasQuarterExpiryTimePassed) {
-        debug("quarter expiry time has passed")
-        debug("Persisted expire time", persistedSession.expiresAt)
-      }
+    if (hasQuarterExpiryTimePassed) {
+      debug("quarter expiry time has passed")
+      debug("Persisted expire time", persistedSession.expiresAt)
+    }
 
-      if (hasPublicDataChanged || hasQuarterExpiryTimePassed) {
-        await refreshSession(
-          headers,
-          {
-            handle,
-            publicData: JSON.parse(persistedSession.publicData || ""),
-            jwtPayload: null,
-            antiCSRFToken: persistedSession.antiCSRFToken,
-            sessionToken,
-          },
-          {publicDataChanged: hasPublicDataChanged},
-        )
-      }
+    if (hasPublicDataChanged || hasQuarterExpiryTimePassed) {
+      await refreshSession(
+        headers,
+        {
+          handle,
+          publicData: persistedPublicData,
+          jwtPayload: null,
+          antiCSRFToken: persistedSession.antiCSRFToken,
+          sessionToken,
+        },
+        {
+          publicDataChanged: hasPublicDataChanged,
+          rotateCredentials: !isRsc,
+        },
+      )
     }
 
     return {
       handle,
-      publicData: JSON.parse(persistedSession.publicData || ""),
+      publicData: persistedPublicData,
       jwtPayload: null,
       antiCSRFToken: persistedSession.antiCSRFToken,
       sessionToken,
@@ -1056,7 +1096,10 @@ async function createAnonymousSession({headers}: {headers: Headers}) {
 async function refreshSession(
   headers: Headers,
   sessionKernel: SessionKernel,
-  {publicDataChanged}: {publicDataChanged: boolean},
+  {
+    publicDataChanged,
+    rotateCredentials = true,
+  }: {publicDataChanged: boolean; rotateCredentials?: boolean},
 ) {
   debug("Refreshing session", sessionKernel)
   if (sessionKernel.jwtPayload?.isAnonymous) {
@@ -1072,20 +1115,57 @@ async function refreshSession(
     setPublicDataCookie(headers, publicDataToken, expiresAt)
   } else if (global.sessionConfig.method === "essential" && "sessionToken" in sessionKernel) {
     const expiresAt = addMinutes(new Date(), global.sessionConfig.sessionExpiryMinutes as number)
+    const antiCSRFToken = sessionKernel.antiCSRFToken
 
     debug("Updating session in db with", {expiresAt})
     if (publicDataChanged) {
       debug("Public data has changed")
-      const publicDataToken = createPublicDataToken(sessionKernel.publicData)
-      setPublicDataCookie(headers, publicDataToken, expiresAt)
+      if (rotateCredentials) {
+        // Re-sign the opaque session token so the publicData fingerprint
+        // embedded in it matches the current DB publicData, and persist the
+        // matching token checksum in the same write. The issued cookie and the
+        // server-side `hashedSessionToken` therefore always agree, and the next
+        // request converges instead of being treated as another profile
+        // change on every refresh.
+        const newSessionToken = reSignSessionToken(
+          sessionKernel.sessionToken,
+          sessionKernel.publicData,
+        )
+        const publicDataToken = createPublicDataToken(sessionKernel.publicData)
+
+        await global.sessionConfig.updateSession(sessionKernel.handle, {
+          expiresAt,
+          publicData: JSON.stringify(sessionKernel.publicData),
+          hashedSessionToken: hash256(newSessionToken),
+        })
+
+        setSessionCookie(headers, newSessionToken, expiresAt)
+        setCSRFCookie(headers, antiCSRFToken, expiresAt)
+        setPublicDataCookie(headers, publicDataToken, expiresAt)
+        return
+      }
+
+      // Context that cannot deliver refreshed cookies (e.g. RSC): keep the
+      // token/checksum untouched and only persist the synced publicData plus
+      // the rolled expiry.
       await global.sessionConfig.updateSession(sessionKernel.handle, {
         expiresAt,
         publicData: JSON.stringify(sessionKernel.publicData),
       })
-    } else {
-      await global.sessionConfig.updateSession(sessionKernel.handle, {
-        expiresAt,
-      })
+      return
+    }
+
+    // Pure rolling-expiry refresh: slide the DB expiry and re-issue the same
+    // credentials with the extended cookie lifetime so the browser cookie does
+    // not expire before the rolling DB window. The token and its checksum are
+    // unchanged, so concurrent in-flight requests stay valid.
+    await global.sessionConfig.updateSession(sessionKernel.handle, {
+      expiresAt,
+    })
+    if (rotateCredentials) {
+      setSessionCookie(headers, sessionKernel.sessionToken, expiresAt)
+      setCSRFCookie(headers, antiCSRFToken, expiresAt)
+      setPublicDataCookie(headers, createPublicDataToken(sessionKernel.publicData), expiresAt)
     }
   } else if (global.sessionConfig.method === "advanced") {
     throw new Error("refreshSession() not implemented for advanced method")
